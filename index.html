@@ -1,0 +1,156 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#101010"><meta name="robots" content="noindex"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="1BAO"><meta name="apple-mobile-web-app-status-bar-style" content="black"><title>1BAO</title><link rel="manifest" href="./manifest.json"><link rel="apple-touch-icon" href="./icon.png"><link rel="icon" href="./icon.png"><style>
+body{margin:0;background:#101010;color:#fff;font:17px/1.5 -apple-system,system-ui,sans-serif}#casca{max-width:400px;margin:0 auto;padding:calc(56px + env(safe-area-inset-top)) 24px 40px}img{border-radius:16px;display:block}h1{font-size:28px;line-height:1.2;margin:24px 0 12px}p{color:#c9c9c9;margin:12px 0}ol{padding-left:22px;color:#c9c9c9}li{margin:10px 0}b{color:#fff}.b{display:block;box-sizing:border-box;width:100%;min-height:52px;margin-top:12px;padding:14px;border-radius:12px;border:1px solid #666;background:transparent;color:#fff;font:600 17px -apple-system,system-ui,sans-serif;text-align:center;cursor:pointer}.main{background:#ff9e00;border-color:#ff9e00;color:#101010}input{position:absolute;opacity:0;width:1px;height:1px}label:focus-within,button:focus-visible{outline:3px solid #fff;outline-offset:2px}#m{color:#ffcb66}
+</style></head><body><main id="casca"></main><script id="core">// Casca do 1BAO: guarda o código do aplicativo e troca de versão sem tocar nos treinos.
+window.Casca = (() => {
+  const DB = '1bao-casca', KEY = 'calistenia-pro-v1', BOOT = '1bao-abrindo', PREFIX = '1BAO-ATUALIZACAO:';
+  const DATA = /(<script type="application\/json" id="portable11">)([\s\S]*?)(<\/script>)/;
+  const TAIL = /\s*<!--1BAO-PACOTE (\{[^\n]*?\})-->\s*$/;
+  const wrap = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  let link = null;
+  const open = () => link ||= new Promise((ok, no) => { const r = indexedDB.open(DB, 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => { link = null; no(r.error); }; });
+  const get = async k => wrap((await open()).transaction('kv').objectStore('kv').get(k));
+  // Tudo ou nada: se o iPhone interromper no meio, continua valendo a versão que estava instalada.
+  const put = async all => { const t = (await open()).transaction('kv', 'readwrite'), s = t.objectStore('kv'); for (const [k, v] of Object.entries(all)) v === undefined ? s.delete(k) : s.put(v, k); return new Promise((ok, no) => { t.oncomplete = () => ok(); t.onerror = t.onabort = () => no(t.error || Error('Sem espaço no aparelho')); }); };
+  const sha = async t => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const fail = t => { const e = Error(t); e.casca = true; return e; };
+  const valid = d => !!(d && d.version === 1 && d.settings && Array.isArray(d.history) && Array.isArray(d.plans) && Array.isArray(d.custom));
+  const parse = t => { try { const d = JSON.parse(t); return valid(d) ? d : null; } catch { return null; } };
+
+  // Lê um pacote (arquivo inteiro) ou um código de atualização (só o que mudou) e confere a integridade.
+  async function read(text) {
+    text = String(text || '').replace(/^\uFEFF/, '').trim(); const now = await get('codigo');
+    if (text.startsWith(PREFIX)) {
+      if (!now) throw fail('Este código só serve para quem já tem o 1BAO instalado. Escolha o arquivo de instalação.');
+      let p; try {
+        const raw = Uint8Array.from(atob(text.slice(PREFIX.length).replace(/\s/g, '')), c => c.charCodeAt(0));
+        p = JSON.parse(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+      } catch { throw fail('O código está incompleto ou foi alterado. Copie de novo, do começo ao fim. Nada mudou no aplicativo.'); }
+      if (now.hash === p.para) throw fail('A versão ' + p.versao + ' já está instalada.');
+      if (now.hash !== p.de) throw fail('Este código é para quem está na versão ' + p.deVersao + ' e aqui está a ' + now.versao + '. Peça o arquivo completo.');
+      let out = '', at = 0; for (const [pos, del, add] of p.trocas) { out += now.html.slice(at, pos) + add; at = pos + del; } out += now.html.slice(at);
+      if (await sha(out) !== p.para) throw fail('O código não passou na conferência. Nada mudou no aplicativo.');
+      return { html: out, versao: p.versao, hash: p.para, novidades: p.novidades || '', dados: null };
+    }
+    const tail = text.match(TAIL);
+    if (!tail) throw fail(/^\s*<|^\s*\{/.test(text) ? 'Este arquivo não é uma versão do 1BAO, ou veio incompleto.' : 'Isto não é uma atualização do 1BAO.');
+    const info = JSON.parse(tail[1]), body = text.slice(0, tail.index), m = body.match(DATA);
+    if (!m) throw fail('O arquivo veio incompleto.');
+    const html = body.replace(DATA, (_, a, b, c) => a + '{}' + c);
+    if (await sha(html) !== info.hash) throw fail('O arquivo veio incompleto ou foi alterado. Baixe de novo. Nada mudou no aplicativo.');
+    if (now && now.hash === info.hash) throw fail('A versão ' + info.versao + ' já está instalada.');
+    return { html, versao: info.versao, hash: info.hash, novidades: info.novidades || '', dados: parse(m[2]) };
+  }
+  async function stored() { // treinos gravados pelo aplicativo neste aparelho
+    const list = []; try { list.push(parse(localStorage.getItem(KEY))); } catch {}
+    try { const d = await new Promise((ok, no) => { const r = indexedDB.open('calistenia-pro-v5', 1); r.onupgradeneeded = () => r.result.createObjectStore('data'); r.onsuccess = () => ok(r.result); r.onerror = r.onblocked = () => no(r.error); }); const v = await wrap(d.transaction('data').objectStore('data').get('current')); d.close(); if (valid(v?.data)) list.push(v.data); } catch {}
+    return list.filter(Boolean).sort((a, b) => (b.updated5 || 0) - (a.updated5 || 0) || (a.photoFallback5 ? 1 : 0) - (b.photoFallback5 ? 1 : 0))[0] || null;
+  }
+  const ids = d => (d?.history || []).filter(h => h.end).map(h => h.id);
+  const copies = async d => [{ em: Date.now(), versao: (await get('codigo'))?.versao || '', dados: JSON.stringify(d) }, ...(await get('copias') || [])].slice(0, 5);
+  async function install(p, data) {
+    const now = await get('codigo'), seed = await get('partida'), mine = data || await stored();
+    if (!seed && !mine && !p.dados) throw fail('Este arquivo é só de atualização. Para instalar, use o arquivo de instalação.');
+    const { dados, ...code } = p, all = { codigo: { ...code, em: Date.now() }, falha: undefined };
+    if (now) all.anterior = now;
+    if (!seed) all.partida = JSON.stringify(p.dados || mine);
+    if (mine) all.copias = await copies(mine);
+    all.conferir = { ids: ids(mine || p.dados), de: now?.versao || '', para: p.versao };
+    await put(all); try { localStorage.removeItem(BOOT); } catch {}
+  }
+  async function back(data) {
+    const now = await get('codigo'), old = await get('anterior'); if (!old) throw fail('Não há versão anterior guardada.');
+    const mine = data || await stored(), all = { codigo: old, anterior: now, conferir: { ids: ids(mine), de: now.versao, para: old.versao } };
+    if (mine) all.copias = await copies(mine); await put(all); try { localStorage.removeItem(BOOT); } catch {}
+  }
+  return { get, put, read, install, back, stored, copies, valid, parse, DATA, BOOT, PREFIX, ids };
+})();
+</script><script type="text/plain" id="painel">// Painel da casca dentro do aplicativo: funciona em qualquer versão instalada.
+(async () => {
+  document.currentScript?.remove(); const C = window.Casca, sleep = ms => new Promise(r => setTimeout(r, ms));
+  for (let i = 0; i < 200 && (typeof baoStarting === 'undefined' || baoStarting || !ready5); i++) await sleep(100);
+  if (typeof baoStarting === 'undefined' || baoStarting) return; // o próximo início abre a recuperação
+  try { localStorage.removeItem(C.BOOT); } catch {}
+  const first = new Set(C.ids(C.parse(await C.get('partida'))));
+  let code = await C.get('codigo'), prev = await C.get('anterior'), saved = await C.get('backup') || 0, pending = null, busy = false;
+  const br = t => new Date(t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const done = () => S.history.filter(h => h.end), count = n => n + (n === 1 ? ' treino' : ' treinos');
+  const same = h => S.history.some(x => x.end && x.date === h.date && (h.planId ? x.planId === h.planId : x.name === h.name) && Math.abs((x.end - x.start) - (h.end - h.start)) < 90000);
+  const join = list => { const have = new Set(S.history.map(h => h.id)), add = list.filter(h => h && h.id && h.end && Array.isArray(h.ex) && !have.has(h.id) && !same(h)); if (add.length) { S.history = [...S.history, ...JSON.parse(JSON.stringify(add))].sort((a, b) => String(a.date).localeCompare(String(b.date)) || (a.start || 0) - (b.start || 0)); init5(); save(); } return add.length; };
+  const settle = async () => { save(); try { await Promise.race([saveQueue5, sleep(4000)]); } catch {} };
+  const show = (title, body) => openModal(modalHead(title) + '<div class="stack">' + body + '</div>');
+  const problem = e => { console.error(e); return e?.casca ? e.message : 'Não deu certo. Nada mudou no aplicativo nem nos treinos.'; };
+  const api = window.cascaUI = {
+    abrir() {
+      if (S.active) return flash('Conclua ou descarte o treino em andamento antes de atualizar.');
+      pending = null; show('Atualizar aplicativo', '<p>Seus ' + count(done().length) + ' ficam onde estão. Uma cópia é guardada antes da troca.</p><label class="button primary" style="display:block;text-align:center;padding:14px;border-radius:10px;background:#ff9e00;color:#101010;font-weight:700;cursor:pointer">Escolher arquivo da versão nova<input id="cascaFile" type="file" style="position:absolute;opacity:0;width:1px;height:1px" onchange="cascaUI.arquivo(this)"></label><label class="field"><span>Ou cole o código de atualização</span><textarea id="cascaCode" rows="4" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="' + C.PREFIX + '…"></textarea></label><button class="full17" onclick="cascaUI.codigo()">Conferir código</button><p id="cascaMsg" role="status"></p><small>Use só arquivos e códigos feitos para o seu 1BAO: eles passam a ser o aplicativo.</small>');
+    },
+    async arquivo(i) { const f = i.files?.[0]; i.value = ''; if (f) api.conferir(await f.text()); },
+    codigo() { const t = document.getElementById('cascaCode').value; if (t.trim()) api.conferir(t); },
+    async conferir(text) {
+      const m = document.getElementById('cascaMsg'); m.textContent = 'Conferindo…';
+      try { pending = await C.read(text); show('Versão ' + E(pending.versao), '<p>Instalada agora: ' + E(code.versao) + '</p>' + (pending.novidades ? '<p style="white-space:pre-line">' + E(pending.novidades) + '</p>' : '') + '<p>' + count(done().length) + ' continuam no aparelho.</p><button class="primary full17" onclick="cascaUI.instalar()">Atualizar agora</button>'); }
+      catch (e) { m.textContent = problem(e); }
+    },
+    async instalar() { if (!pending || busy) return; busy = true; try { await settle(); await C.install(pending, S); location.reload(); } catch (e) { busy = false; flash(problem(e)); } },
+    voltar() { if (S.active) return flash('Conclua ou descarte o treino em andamento antes.'); show('Voltar à versão ' + E(prev.versao), '<p>Só o aplicativo muda. Seus ' + count(done().length) + ' continuam aqui.</p><button class="primary full17" onclick="cascaUI.voltarJa()">Voltar à versão ' + E(prev.versao) + '</button>'); },
+    async voltarJa() { if (busy) return; busy = true; try { await settle(); await C.back(S); location.reload(); } catch (e) { busy = false; flash(problem(e)); } },
+    async backup() {
+      const name = '1BAO-backup-' + today() + '.json', file = new File([JSON.stringify(S)], name, { type: 'application/json' });
+      try {
+        if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], title: name });
+        else { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
+        saved = Date.now(); await C.put({ backup: saved }); render(); flash('Backup gerado. Guarde no app Arquivos ou no iCloud.');
+      } catch (e) { if (e?.name !== 'AbortError') exportBackup(); }
+    },
+    async somar(i) {
+      const f = i.files?.[0]; i.value = ''; if (!f) return;
+      try { let t = await f.text(); if (/^\s*</.test(t)) t = t.match(C.DATA)?.[2] || ''; const d = JSON.parse(t), list = d?.history || d?.data?.history; if (!Array.isArray(list)) throw 0; const n = join(list); render(); flash(n ? count(n) + (n === 1 ? ' somado.' : ' somados.') : 'Nenhum treino novo nesse arquivo.'); }
+      catch { flash('Esse arquivo não é um backup do 1BAO.'); }
+    },
+  };
+  const file = (text, call) => '<label class="button" style="display:block;text-align:center;padding:14px;border:1px solid var(--line);border-radius:10px;cursor:pointer">' + text + '<input type="file" style="position:absolute;opacity:0;width:1px;height:1px" onchange="' + call + '(this)"></label>';
+  const late = () => { const n = done().filter(h => h.end > saved && !first.has(h.id)).length; return !saved && n ? 'Você ainda não fez backup neste aplicativo.' : saved && n && Date.now() - saved > 14 * 864e5 ? 'Último backup há ' + Math.floor((Date.now() - saved) / 864e5) + ' dias.' : ''; };
+  const data = baoPages.baoData, home = baoPages.hoje;
+  baoPages.baoData = () => { const l = done(), z = l[l.length - 1]; return '<section class="c40" id="cascaCard"><div class="eye40">Versão ' + E(code.versao) + '</div><p class="sub40">' + (storageOK && !baoPersistenceBlocked ? 'Tudo salvo neste aparelho' : 'Atenção: o aparelho não está gravando. Faça um backup agora.') + '</p><p class="note40">' + count(l.length) + (z ? ' · último: ' + E(z.name) + ', ' + E(z.date.split('-').reverse().slice(0, 2).join('/')) : '') + '</p><p class="note40">Backup: ' + (saved ? br(saved) : 'ainda não') + '</p><div class="stack40"><button onclick="cascaUI.abrir()">Atualizar aplicativo</button><button onclick="cascaUI.backup()">Fazer backup</button>' + file('Somar treinos de outra cópia', 'cascaUI.somar') + (prev ? '<button onclick="cascaUI.voltar()">Voltar à versão ' + E(prev.versao) + '</button>' : '') + '</div></section>' + data(); };
+  baoPages.hoje = () => home() + (late() ? '<section class="c40"><div class="eye40">Backup</div><p class="sub40">' + late() + '</p><p class="note40">Os treinos ficam só neste aparelho. O backup protege você se trocar ou perder o iPhone.</p><div class="stack40"><button onclick="cascaUI.backup()">Fazer backup</button></div></section>' : '');
+  // Depois de cada troca de versão, confere treino por treino e repõe o que faltar.
+  const check = await C.get('conferir');
+  if (check) {
+    const have = new Set(S.history.map(h => h.id)), gone = check.ids.filter(i => !have.has(i)); let text = (check.de ? 'Versão ' + check.para + ' em uso. ' : '1BAO instalado. ') + count(check.ids.length) + ' conferidos: todos aqui.';
+    if (gone.length) { const old = C.parse((await C.get('copias') || [])[0]?.dados) || C.parse(await C.get('partida')), n = join((old?.history || []).filter(h => gone.includes(h.id))); text = 'Versão ' + check.para + ' em uso. ' + (n === gone.length ? count(n) + ' faltavam e foram repostos da cópia.' : 'Faltam treinos: use "Voltar à versão anterior" em Dados e ajustes.'); }
+    await C.put({ conferir: undefined }); setTimeout(() => flash(text), 400); window.cascaCheck = text;
+  }
+  render(); navigator.storage?.persist?.().catch(() => {});
+})();
+</script><script>(async () => {
+  const C = window.Casca, box = document.getElementById('casca'), text = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1, icon = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  const page = html => { box.innerHTML = '<img src="./icon.png" alt="" width="72" height="72">' + html; };
+  const file = label => '<label class="b main">' + label + '<input type="file" id="f"></label><p id="m" role="status"></p>';
+  const listen = () => { document.getElementById('f').onchange = async e => { const f = e.target.files[0], m = document.getElementById('m'); e.target.value = ''; if (!f) return; m.textContent = 'Conferindo…'; try { await C.install(await C.read(await f.text())); location.reload(); } catch (x) { console.error(x); m.textContent = x.casca ? x.message : 'Não deu para instalar. Tente de novo.'; } }; };
+  if (ios && !icon) return page('<h1>Instale o 1BAO</h1><ol><li>Toque em <b>Compartilhar</b> no Safari.</li><li>Escolha <b>Adicionar à Tela de Início</b>.</li><li>Abra o 1BAO pelo ícone novo.</li></ol><p>Os treinos ficam guardados no aplicativo do ícone, não no Safari.</p>');
+  let code; try { code = await C.get('codigo'); } catch { return page('<h1>O aparelho não liberou o armazenamento</h1><p>Feche o 1BAO e abra de novo. Seus dados não foram apagados.</p>'); }
+  if (!code) { page('<h1>Falta só o arquivo</h1><p>Escolha o arquivo <b>1BAO-instalacao</b> que você recebeu. Ele traz o aplicativo e seus treinos.</p>' + file('Escolher arquivo') + '<p>Nada é enviado para a internet: o arquivo fica neste aparelho.</p>'); return listen(); }
+  const run = async () => {
+    try { localStorage.setItem(C.BOOT, String((+localStorage.getItem(C.BOOT) || 0) + 1)); } catch {}
+    const seed = (await C.get('partida')).replace(/</g, '\\u003c'), core = document.getElementById('core').textContent, panel = document.getElementById('painel').textContent;
+    let html = code.html.replace(C.DATA, (_, a, b, c) => a + seed + c);
+    const head = '<meta name="apple-mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="./icon.png"><script>' + core + ';document.currentScript.remove()</' + 'script>', at = html.lastIndexOf('</body>');
+    html = html.slice(0, at) + '<script>' + panel + '</' + 'script>' + html.slice(at); html = html.replace('</title>', () => '</title>' + head);
+    document.open(); document.write(html); document.close();
+  };
+  // Duas aberturas seguidas sem o aplicativo ficar pronto: oferece saída, sem mexer nos treinos.
+  let tries = 0; try { tries = +localStorage.getItem(C.BOOT) || 0; } catch {}
+  if (tries >= 2) {
+    const old = await C.get('anterior'), mine = await C.stored();
+    page('<h1>A versão ' + text(code.versao) + ' não abriu</h1><p>Seus treinos estão guardados' + (mine ? ': ' + C.ids(mine).length + ' registrados' : '') + '.</p>' + (old ? '<button class="b main" id="old">Voltar à versão ' + text(old.versao) + '</button>' : '') + '<button class="b" id="again">Tentar abrir de novo</button><button class="b" id="save">Fazer backup dos treinos</button>' + file('Instalar outro arquivo'));
+    listen(); const on = (id, f) => { const b = document.getElementById(id); if (b) b.onclick = f; }, m = document.getElementById('m');
+    on('old', async () => { try { await C.back(); location.reload(); } catch (x) { m.textContent = x.casca ? x.message : 'Não deu certo. Tente de novo.'; } });
+    on('again', () => { try { localStorage.removeItem(C.BOOT); } catch {} location.reload(); });
+    on('save', async () => { const d = JSON.stringify(mine || C.parse(await C.get('partida'))), f = new File([d], '1BAO-backup.json', { type: 'application/json' }); try { if (navigator.canShare?.({ files: [f] })) await navigator.share({ files: [f] }); else { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); } } catch {} });
+    return;
+  }
+  run();
+})();
+</script></body></html>
